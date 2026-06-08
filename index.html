@@ -1,0 +1,368 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>TOTP 验证码</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jsSHA/3.3.1/sha1.js"></script>
+    <script src="totp.js"></script>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+
+        body {
+            font-family: -apple-system, "PingFang SC", "Helvetica Neue", sans-serif;
+            background: #f5f5f7;
+            min-height: 100vh;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            padding: 20px;
+        }
+
+        .card {
+            width: 100%;
+            max-width: 400px;
+            background: #fff;
+            border-radius: 16px;
+            padding: 32px 24px;
+            box-shadow: 0 2px 16px rgba(0,0,0,0.08);
+        }
+
+        h1 {
+            font-size: 1.3rem;
+            color: #1d1d1f;
+            text-align: center;
+            margin-bottom: 24px;
+            font-weight: 600;
+        }
+
+        .input-group { margin-bottom: 20px; }
+
+        input[type="text"] {
+            width: 100%;
+            padding: 14px 16px;
+            border: 1px solid #d2d2d7;
+            border-radius: 10px;
+            font-size: 1rem;
+            color: #1d1d1f;
+            background: #fafafa;
+            transition: border-color 0.2s;
+        }
+        input[type="text"]:focus {
+            outline: none;
+            border-color: #007aff;
+            background: #fff;
+        }
+        input[type="text"].error {
+            border-color: #ff3b30;
+        }
+
+        .btn {
+            width: 100%;
+            padding: 14px;
+            border: none;
+            border-radius: 10px;
+            font-size: 1rem;
+            font-weight: 500;
+            cursor: pointer;
+            transition: opacity 0.2s;
+        }
+        .btn:active { opacity: 0.7; }
+
+        .btn-primary {
+            background: #007aff;
+            color: #fff;
+        }
+
+        .btn-copy {
+            background: #f5f5f7;
+            color: #1d1d1f;
+            border: 1px solid #d2d2d7;
+        }
+        .btn-copy.copied {
+            background: #34c759;
+            color: #fff;
+            border-color: #34c759;
+        }
+
+        /* Result area */
+        #result-area { display: none; text-align: center; }
+
+        .timer-section {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 8px;
+            margin-bottom: 16px;
+        }
+
+        .timer-ring {
+            position: relative;
+            width: 44px;
+            height: 44px;
+        }
+        .timer-ring svg {
+            transform: rotate(-90deg);
+            width: 100%;
+            height: 100%;
+        }
+        .timer-ring circle {
+            fill: none;
+            stroke-width: 3;
+            stroke-linecap: round;
+        }
+        .timer-ring .bg { stroke: #e8e8ed; }
+        .timer-ring .progress { stroke: #007aff; stroke-dasharray: 113; stroke-dashoffset: 0; transition: stroke-dashoffset 1s linear; }
+        .timer-num {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            font-size: 0.8rem;
+            font-weight: 600;
+            color: #86868b;
+        }
+
+        .otp-code {
+            font-family: "SF Mono", "Menlo", "Consolas", monospace;
+            font-size: 2.6rem;
+            font-weight: 700;
+            color: #1d1d1f;
+            letter-spacing: 4px;
+            margin: 20px 0;
+        }
+
+        .offset-row {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 12px;
+            margin-top: 16px;
+            font-size: 0.85rem;
+            color: #86868b;
+        }
+        .offset-row button {
+            width: 32px;
+            height: 32px;
+            border: 1px solid #d2d2d7;
+            border-radius: 8px;
+            background: #fafafa;
+            font-size: 1.1rem;
+            color: #1d1d1f;
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            transition: background 0.2s;
+        }
+        .offset-row button:hover { background: #e8e8ed; }
+        .offset-value {
+            min-width: 40px;
+            text-align: center;
+            font-weight: 600;
+            color: #1d1d1f;
+        }
+
+        .sync-status {
+            font-size: 0.8rem;
+            color: #86868b;
+            margin-top: 6px;
+        }
+        .sync-status.ok { color: #34c759; }
+        .sync-status.fail { color: #ff9500; }
+
+        .back-link {
+            display: inline-block;
+            margin-top: 20px;
+            color: #86868b;
+            font-size: 0.9rem;
+            cursor: pointer;
+            text-decoration: none;
+        }
+        .back-link:hover { color: #007aff; }
+    </style>
+</head>
+<body>
+    <div class="card">
+        <h1>TOTP 验证码</h1>
+
+        <div id="input-area">
+            <div class="input-group">
+                <input type="text" id="secret-key" placeholder="输入 Base32 密钥" autocomplete="off">
+            </div>
+            <button class="btn btn-primary" id="start-btn">生成验证码</button>
+            <div id="sync-status" class="sync-status" style="text-align:center; margin-top:8px;"></div>
+        </div>
+
+        <div id="result-area">
+            <div class="timer-section">
+                <div class="timer-ring">
+                    <svg>
+                        <circle class="bg" cx="22" cy="22" r="18"></circle>
+                        <circle class="progress" cx="22" cy="22" r="18" id="progress"></circle>
+                    </svg>
+                    <span class="timer-num" id="timer-num">30</span>
+                </div>
+            </div>
+
+            <div class="otp-code" id="otp-code">------</div>
+
+            <div class="offset-row">
+                <span>时间校正</span>
+                <button id="offset-minus" title="-1秒">−</button>
+                <span class="offset-value" id="offset-display">0s</span>
+                <button id="offset-plus" title="+1秒">+</button>
+            </div>
+
+            <div style="margin-top: 16px;">
+                <button class="btn btn-copy" id="copy-btn">复制验证码</button>
+            </div>
+
+            <a class="back-link" id="reset-btn">&larr; 返回更换密钥</a>
+        </div>
+    </div>
+
+    <script>
+    (function() {
+        // Time offset in seconds (server - local)
+        var timeOffset = 0;
+
+        function getEpoch() {
+            return Math.floor(Date.now() / 1000) + timeOffset;
+        }
+
+        // DOM
+        var inputArea = document.getElementById('input-area');
+        var resultArea = document.getElementById('result-area');
+        var input = document.getElementById('secret-key');
+        var startBtn = document.getElementById('start-btn');
+        var copyBtn = document.getElementById('copy-btn');
+        var resetBtn = document.getElementById('reset-btn');
+        var otpCode = document.getElementById('otp-code');
+        var timerNum = document.getElementById('timer-num');
+        var progress = document.getElementById('progress');
+        var offsetDisplay = document.getElementById('offset-display');
+        var syncStatus = document.getElementById('sync-status');
+
+        var timerInterval = null;
+        var currentSecret = '';
+        var CIRCUMFERENCE = 113;
+
+        // Restore
+        var last = localStorage.getItem('totp_last_secret');
+        if (last) input.value = last;
+        var savedOffset = localStorage.getItem('totp_offset');
+        if (savedOffset) {
+            timeOffset = parseInt(savedOffset) || 0;
+            offsetDisplay.innerText = timeOffset + 's';
+        }
+
+        // Auto sync time on load
+        syncTime();
+
+        function syncTime() {
+            syncStatus.innerText = '正在同步时间...';
+            syncStatus.className = 'sync-status';
+            var t1 = Date.now();
+            fetch('https://worldtimeapi.org/api/timezone/Etc/UTC')
+                .then(function(r) { return r.json(); })
+                .then(function(data) {
+                    var t2 = Date.now();
+                    var serverTime = data.unixtime;
+                    var rtt = Math.round((t2 - t1) / 2);
+                    var localEpoch = Math.floor(t2 / 1000);
+                    timeOffset = serverTime - localEpoch + Math.round(rtt / 1000);
+                    // round to nearest second
+                    localStorage.setItem('totp_offset', timeOffset);
+                    offsetDisplay.innerText = timeOffset + 's';
+                    if (Math.abs(timeOffset) > 2) {
+                        syncStatus.innerText = '已校正 ' + timeOffset + ' 秒偏差';
+                        syncStatus.className = 'sync-status ok';
+                    } else {
+                        syncStatus.innerText = '时间同步完成';
+                        syncStatus.className = 'sync-status ok';
+                    }
+                    setTimeout(function() { syncStatus.innerText = ''; }, 3000);
+                })
+                .catch(function() {
+                    syncStatus.innerText = '同步失败，使用本地时间（可手动校正）';
+                    syncStatus.className = 'sync-status fail';
+                });
+        }
+
+        // Offset buttons
+        document.getElementById('offset-minus').addEventListener('click', function() {
+            timeOffset--;
+            offsetDisplay.innerText = timeOffset + 's';
+            localStorage.setItem('totp_offset', timeOffset);
+        });
+        document.getElementById('offset-plus').addEventListener('click', function() {
+            timeOffset++;
+            offsetDisplay.innerText = timeOffset + 's';
+            localStorage.setItem('totp_offset', timeOffset);
+        });
+
+        startBtn.addEventListener('click', function() {
+            var secret = input.value.replace(/\s/g, '').toUpperCase();
+            if (!secret) {
+                input.classList.add('error');
+                setTimeout(function() { input.classList.remove('error'); }, 1000);
+                return;
+            }
+
+            currentSecret = secret;
+            localStorage.setItem('totp_last_secret', input.value);
+
+            inputArea.style.display = 'none';
+            resultArea.style.display = 'block';
+            startTimer();
+        });
+
+        resetBtn.addEventListener('click', function() {
+            clearInterval(timerInterval);
+            timerInterval = null;
+            resultArea.style.display = 'none';
+            inputArea.style.display = 'block';
+            otpCode.innerText = '------';
+        });
+
+        function startTimer() {
+            var tick = function() {
+                var epoch = getEpoch();
+                var countDown = 30 - (epoch % 30);
+
+                timerNum.innerText = countDown;
+                progress.style.strokeDashoffset = CIRCUMFERENCE - (countDown / 30) * CIRCUMFERENCE;
+
+                try {
+                    var code = TOTP.generate(currentSecret, getEpoch());
+                    if (code) {
+                        otpCode.innerText = code.slice(0, 3) + ' ' + code.slice(3);
+                    } else {
+                        otpCode.innerText = 'ERROR';
+                    }
+                } catch (e) {
+                    otpCode.innerText = 'ERROR';
+                }
+            };
+            tick();
+            timerInterval = setInterval(tick, 1000);
+        }
+
+        copyBtn.addEventListener('click', function() {
+            var code = otpCode.innerText.replace(/\s/g, '');
+            if (code.length !== 6) return;
+
+            navigator.clipboard.writeText(code).then(function() {
+                copyBtn.classList.add('copied');
+                copyBtn.innerText = '已复制';
+                setTimeout(function() {
+                    copyBtn.classList.remove('copied');
+                    copyBtn.innerText = '复制验证码';
+                }, 1500);
+            });
+        });
+    })();
+    </script>
+</body>
+</html>

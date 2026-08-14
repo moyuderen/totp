@@ -157,11 +157,30 @@
         }
         .offset-row button:hover { background: #e8e8ed; }
         .offset-value {
-            min-width: 40px;
+            min-width: 44px;
             text-align: center;
             font-weight: 600;
             color: #1d1d1f;
         }
+        .resync-row {
+            display: flex;
+            justify-content: center;
+            margin-top: 10px;
+        }
+        .btn-resync {
+            display: inline-flex;
+            align-items: center;
+            border: 1px solid #d2d2d7;
+            border-radius: 16px;
+            background: #fafafa;
+            font-size: 0.78rem;
+            color: #007aff;
+            padding: 6px 16px;
+            cursor: pointer;
+            transition: background 0.2s;
+        }
+        .btn-resync:hover { background: #e8e8ed; }
+        .btn-resync:disabled { opacity: 0.5; cursor: default; }
 
         .sync-status {
             font-size: 0.8rem;
@@ -210,9 +229,13 @@
             <div class="offset-row">
                 <span>时间校正</span>
                 <button id="offset-minus" title="-1秒">−</button>
-                <span class="offset-value" id="offset-display">0s</span>
+                <span class="offset-value" id="offset-display">0.0s</span>
                 <button id="offset-plus" title="+1秒">+</button>
             </div>
+            <div class="resync-row">
+                <button class="btn-resync" id="resync-btn" title="重新从服务器获取时间">重新同步</button>
+            </div>
+            <div id="result-sync-status" class="sync-status"></div>
 
             <div style="margin-top: 16px;">
                 <button class="btn btn-copy" id="copy-btn">复制验证码</button>
@@ -224,11 +247,11 @@
 
     <script>
     (function() {
-        // Time offset in seconds (server - local)
+        // Time offset in milliseconds (server - local)
         var timeOffset = 0;
 
         function getEpoch() {
-            return Math.floor(Date.now() / 1000) + timeOffset;
+            return Math.floor((Date.now() + timeOffset) / 1000);
         }
 
         // DOM
@@ -248,58 +271,169 @@
         var currentSecret = '';
         var CIRCUMFERENCE = 113;
 
-        // Restore
+        // Restore (migrate 旧版按秒存储的 totp_offset)
         var last = localStorage.getItem('totp_last_secret');
         if (last) input.value = last;
-        var savedOffset = localStorage.getItem('totp_offset');
-        if (savedOffset) {
-            timeOffset = parseInt(savedOffset) || 0;
-            offsetDisplay.innerText = timeOffset + 's';
+        var savedMs = localStorage.getItem('totp_offset_ms');
+        var savedS = localStorage.getItem('totp_offset');
+        if (savedMs != null) {
+            timeOffset = parseInt(savedMs, 10) || 0;
+        } else if (savedS != null) {
+            timeOffset = (parseInt(savedS, 10) || 0) * 1000;
+            localStorage.setItem('totp_offset_ms', timeOffset);
+        }
+        offsetDisplay.innerText = formatOffset(timeOffset);
+
+        // ── 时间自动同步（多源 + 失败重试 + 周期重同步）────────────
+        // 免费时间接口（均已验证支持 CORS，响应体携带服务器时间）：
+        //   1. timeapi.io      JSON dateTime（毫秒精度，UTC）
+        //   2. time.akamai.com 纯文本 epoch 秒
+        //   3. worldtimeapi.org JSON unixtime 秒（备用，近期不太稳定）
+        // 说明：不能依赖 HTTP Date 响应头 —— 它不在 CORS 白名单里，
+        //       跨域 fetch 读不到，必须用响应体里的时间。
+        var TIME_SOURCES = [
+            {
+                name: 'timeapi.io',
+                url: 'https://timeapi.io/api/Time/current/zone?timeZone=Etc/UTC',
+                parse: function(json) {
+                    var s = json && json.dateTime;
+                    if (typeof s !== 'string') return null;
+                    s = s.trim().replace(/(\.\d{3})\d+/, '$1'); // 截断多余小数位，兼容 Safari
+                    if (!/Z$|[+-]\d{2}:?\d{2}$/.test(s)) s += 'Z'; // 接口返回 UTC 但无时区后缀
+                    var ms = Date.parse(s);
+                    return isNaN(ms) ? null : ms;
+                }
+            },
+            {
+                name: 'Akamai',
+                url: 'https://time.akamai.com',
+                parse: function(text) {
+                    var n = parseInt(String(text).trim(), 10);
+                    if (isNaN(n) || n < 1e9) return null;  // 合理性下限：2001 年之后
+                    return n < 1e12 ? n * 1000 : n;        // 兼容返回秒或毫秒
+                }
+            },
+            {
+                name: 'worldtimeapi.org',
+                url: 'https://worldtimeapi.org/api/timezone/Etc/UTC',
+                parse: function(json) {
+                    var u = json && json.unixtime;
+                    return typeof u === 'number' ? u * 1000 : null;
+                }
+            }
+        ];
+        var SYNC_TIMEOUT_MS = 3000;            // 单请求超时
+        var SYNC_RETRY_MS = 15000;             // 失败后重试间隔
+        var SYNC_RETRY_MAX = 3;                // 最大重试次数
+        var SYNC_INTERVAL_MS = 10 * 60 * 1000; // 周期重同步间隔（10 分钟）
+
+        var syncRetries = 0;
+        var syncTimer = null;
+
+        function formatOffset(ms) {
+            var s = ms / 1000;
+            return (s > 0 ? '+' : '') + s.toFixed(1) + 's';
         }
 
-        // Auto sync time on load
-        syncTime();
+        function fetchWithTimeout(url, ms) {
+            var ctrl = new AbortController();
+            var timer = setTimeout(function() { ctrl.abort(); }, ms);
+            return fetch(url, { cache: 'no-store', signal: ctrl.signal })
+                .finally(function() { clearTimeout(timer); });
+        }
 
-        function syncTime() {
-            syncStatus.innerText = '正在同步时间...';
-            syncStatus.className = 'sync-status';
+        // 对单个接口采一次样，返回 {source, offset(ms), rtt(ms)} 或 null
+        function sampleSource(source) {
             var t1 = Date.now();
-            fetch('https://worldtimeapi.org/api/timezone/Etc/UTC')
-                .then(function(r) { return r.json(); })
-                .then(function(data) {
+            return fetchWithTimeout(source.url, SYNC_TIMEOUT_MS)
+                .then(function(r) {
+                    if (!r.ok) throw new Error('HTTP ' + r.status);
                     var t2 = Date.now();
-                    var serverTime = data.unixtime;
-                    var rtt = Math.round((t2 - t1) / 2);
-                    var localEpoch = Math.floor(t2 / 1000);
-                    timeOffset = serverTime - localEpoch + Math.round(rtt / 1000);
-                    // round to nearest second
-                    localStorage.setItem('totp_offset', timeOffset);
-                    offsetDisplay.innerText = timeOffset + 's';
-                    if (Math.abs(timeOffset) > 2) {
-                        syncStatus.innerText = '已校正 ' + timeOffset + ' 秒偏差';
-                        syncStatus.className = 'sync-status ok';
-                    } else {
-                        syncStatus.innerText = '时间同步完成';
-                        syncStatus.className = 'sync-status ok';
-                    }
-                    setTimeout(function() { syncStatus.innerText = ''; }, 3000);
+                    var ct = r.headers.get('content-type') || '';
+                    var bodyP = ct.indexOf('json') >= 0 ? r.json() : r.text();
+                    return bodyP.then(function(body) {
+                        var serverMs = source.parse(body);
+                        if (serverMs == null || isNaN(serverMs)) throw new Error('bad time');
+                        // 中点校正：offset = 服务器时间 − (出发时刻 + 单程延迟)
+                        return {
+                            source: source.name,
+                            offset: serverMs - (t1 + (t2 - t1) / 2),
+                            rtt: t2 - t1
+                        };
+                    });
                 })
-                .catch(function() {
-                    syncStatus.innerText = '同步失败，使用本地时间（可手动校正）';
-                    syncStatus.className = 'sync-status fail';
+                .catch(function() { return null; });
+        }
+
+        // 按顺序尝试各接口，每个接口采样 2 次取 RTT 最小的一次
+        function trySources(idx) {
+            if (idx >= TIME_SOURCES.length) return Promise.resolve(null);
+            var source = TIME_SOURCES[idx];
+            return Promise.all([sampleSource(source), sampleSource(source)])
+                .then(function(samples) {
+                    var best = null;
+                    samples.forEach(function(s) {
+                        if (s && (!best || s.rtt < best.rtt)) best = s;
+                    });
+                    return best || trySources(idx + 1);
                 });
         }
 
-        // Offset buttons
+        function setSyncStatus(cls, msg) {
+            var el = document.getElementById('result-sync-status');
+            if (el) { el.innerText = msg; el.className = 'sync-status ' + cls; }
+            syncStatus.innerText = msg;
+            syncStatus.className = 'sync-status ' + cls;
+        }
+
+        function syncTime() {
+            if (syncTimer) { clearTimeout(syncTimer); syncTimer = null; }
+            setSyncStatus('', '正在同步时间...');
+            return trySources(0)
+                .then(function(result) {
+                    if (result) {
+                        syncRetries = 0;
+                        timeOffset = Math.round(result.offset);
+                        localStorage.setItem('totp_offset_ms', timeOffset);
+                        offsetDisplay.innerText = formatOffset(timeOffset);
+                        var msg = '已通过 ' + result.source + ' 同步';
+                        if (Math.abs(timeOffset) > 1000) msg += '，校正 ' + formatOffset(timeOffset) + ' 偏差';
+                        setSyncStatus('ok', msg);
+                    } else {
+                        setSyncStatus('fail', '自动同步失败，使用本地时间（可手动校正）');
+                        if (syncRetries < SYNC_RETRY_MAX) {
+                            syncRetries++;
+                            syncTimer = setTimeout(syncTime, SYNC_RETRY_MS);
+                        }
+                    }
+                });
+        }
+
+        // 加载时自动同步 + 周期重同步
+        syncTime();
+        setInterval(syncTime, SYNC_INTERVAL_MS);
+
+        // Offset buttons (±1 秒 = ±1000ms)
         document.getElementById('offset-minus').addEventListener('click', function() {
-            timeOffset--;
-            offsetDisplay.innerText = timeOffset + 's';
-            localStorage.setItem('totp_offset', timeOffset);
+            timeOffset -= 1000;
+            offsetDisplay.innerText = formatOffset(timeOffset);
+            localStorage.setItem('totp_offset_ms', timeOffset);
         });
         document.getElementById('offset-plus').addEventListener('click', function() {
-            timeOffset++;
-            offsetDisplay.innerText = timeOffset + 's';
-            localStorage.setItem('totp_offset', timeOffset);
+            timeOffset += 1000;
+            offsetDisplay.innerText = formatOffset(timeOffset);
+            localStorage.setItem('totp_offset_ms', timeOffset);
+        });
+
+        // 手动重新同步
+        var resyncBtn = document.getElementById('resync-btn');
+        resyncBtn.addEventListener('click', function() {
+            resyncBtn.disabled = true;
+            resyncBtn.innerText = '同步中...';
+            syncTime().then(function() {
+                resyncBtn.disabled = false;
+                resyncBtn.innerText = '重新同步';
+            });
         });
 
         startBtn.addEventListener('click', function() {

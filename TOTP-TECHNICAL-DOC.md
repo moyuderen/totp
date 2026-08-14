@@ -161,7 +161,10 @@ totp/
 
 外部依赖：
 - [jsSHA 3.3.1](https://cdnjs.cloudflare.com/ajax/libs/jsSHA/3.3.1/sha1.js) — 提供 HMAC-SHA1 计算
-- [WorldTimeAPI](https://worldtimeapi.org/) — 提供服务器时间同步（可选）
+- 免费时间同步接口（多源自动降级，均支持 CORS）：
+  - [timeapi.io](https://timeapi.io/) — 主源，JSON `dateTime`，毫秒精度
+  - [time.akamai.com](https://time.akamai.com) — 备源，纯文本 epoch 秒
+  - [worldtimeapi.org](https://worldtimeapi.org/) — 兜底源，JSON `unixtime`（近期不稳定）
 
 ### 3.2 核心函数
 
@@ -211,15 +214,35 @@ function generateTOTP(secret) {
 
 TOTP 对时间精度敏感，设备时钟偏差超过几秒就会导致验证码不匹配。
 
-#### 自动同步
+#### 自动同步（多源 + 中点校正 + 重试 + 周期重同步）
 
-页面加载时调用 `worldtimeapi.org` 获取 UTC 时间，计算偏移量：
+页面加载时、以及之后每 10 分钟，按顺序尝试多个免费时间接口，取第一个可用者：
 
 ```
-offset = serverTime - localTime + RTT/2
+TIME_SOURCES（按优先级）:
+  1. timeapi.io       → JSON dateTime（毫秒精度，UTC）
+  2. time.akamai.com  → 纯文本 epoch 秒
+  3. worldtimeapi.org → JSON unixtime 秒（备用）
 ```
 
-其中 RTT（往返延迟）通过请求前后的时间戳差值估算，取一半作为单程延迟补偿。
+对每个接口采样 2 次，取 RTT 最小的一次，用**中点校正**估算偏移：
+
+```
+t1 = 请求发出时刻（本地）
+t2 = 响应接收时刻（本地）
+offset = serverTime − (t1 + (t2 − t1) / 2)     // 单程延迟 = RTT / 2
+```
+
+- 单请求 3 秒超时（`AbortController`），失败自动切换到下一个接口
+- 全部失败则保留本地时间，15 秒后重试，最多 3 次；同时提示可手动校正
+- 结果页提供「重新同步」按钮，可随时手动触发
+
+> ⚠️ 为什么不用 HTTP `Date` 响应头？虽然每个响应都带 `Date` 头，
+> 但它**不在 CORS 安全名单（CORS-safelisted response headers）中**，
+> 跨域 `fetch` 读不到，必须读取响应体里的时间字段。
+
+偏移量以**毫秒**存储（`localStorage.totp_offset_ms`），旧版按秒存储的
+`totp_offset` 会自动迁移；手动 ±1 秒微调每次增减 1000ms。
 
 #### 手动微调
 
@@ -266,7 +289,7 @@ function getEpoch() {
 | Key | 内容 | 用途 |
 |-----|------|------|
 | `totp_last_secret` | 用户输入的密钥原文 | 下次打开自动填充 |
-| `totp_offset` | 时间校正值（秒） | 避免每次重新同步 |
+| `totp_offset_ms` | 时间校正值（毫秒） | 避免每次重新同步；旧版 `totp_offset`（秒）自动迁移 |
 
 ---
 
